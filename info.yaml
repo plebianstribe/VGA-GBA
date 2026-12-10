@@ -22,14 +22,14 @@ project:
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 pinout:
   # Inputs
-  ui[0]: ""
-  ui[1]: ""
-  ui[2]: ""
-  ui[3]: ""
+  ui[0]: "Move Left"
+  ui[1]: "Move Right"
+  ui[2]: "Move Up"
+  ui[3]: "Move Down"
   ui[4]: ""
   ui[5]: ""
   ui[6]: ""
-  ui[7]: ""
+  ui[7]: "Reset to Home"
 
   # Outputs
   uo[0]: "R1"
