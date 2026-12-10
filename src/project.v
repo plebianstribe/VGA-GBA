@@ -1,14 +1,17 @@
 /*
  * Endless Yellow Walk - original procedural pixel-art VGA demo.
  * Top-level interface based on the Tiny Tapeout VGA example.
- * VGA example: Copyright (c) 2024 Renaldas Zioma / Uri Shaked.
+ * VGA example: Copyright (c) 2024 Renaldas Zioma,
+ * based on the VGA examples by Uri Shaked.
+ * Reference: https://github.com/zvea/tiny-breakout
+ * Developed with AI assistance from OpenAI ChatGPT.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Playground: https://vga-playground.com/?preset=gamepad
- * Replace project.v only. Keep hvsync_generator.v and gamepad_pmod.v.
+ * Playground: https://vga-playground.com/
+ * Replace project.v only. Keep hvsync_generator.v.
  * Direct: ui[0]=left, [1]=right, [2]=up, [3]=down, [7]=home.
- * Gamepad: D-pad to walk; START to return home.
- * Gamepad PMOD: ui[4]=latch, [5]=clock, [6]=data.
+ * Area-optimized edition: 14-bit modular world, small coordinate hash,
+ * original 16x16 artwork and home map; physical area not yet verified.
  *
  * 640x480 VGA, 160x120 logical pixels, 4x integer scaling.
  * No framebuffer, CPU, external RAM, division or multiplication.
@@ -38,26 +41,22 @@ module tt_um_vga_example (
     assign uio_out = 8'b0;
     assign uio_oe = 8'b0;
 
-    // Standard Playground / Tiny Tapeout Gamepad PMOD interface.
-    wire btn_left  = ui_in[0];
-    wire btn_right = ui_in[1];
-    wire btn_up    = ui_in[2];
-    wire btn_down  = ui_in[3];
-    wire btn_home  = ui_in[7];
-
-  wire _unused_ok = &{
-      1'b0,
-      ena,
-      uio_in,
-      ui_in[6:4],
-      pix_x[1:0],
-      pix_y[1:0],
-      hash[31:8],
-      hash[3:0],
-      region[31:4],
-      region[0],
-      shifted_sprite[31:2]
-  };
+    // Direct active-high inputs, synchronized to the pixel clock.
+    reg [4:0] buttons_meta, buttons;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            buttons_meta <= 5'b0;
+            buttons <= 5'b0;
+        end else begin
+            buttons_meta <= {ui_in[7], ui_in[3:0]};
+            buttons <= buttons_meta;
+        end
+    end
+    wire btn_left  = buttons[0];
+    wire btn_right = buttons[1];
+    wire btn_up    = buttons[2];
+    wire btn_down  = buttons[3];
+    wire btn_home  = buttons[4];
 
     // Cancel opposing directions. Vertical wins if both axes are pressed.
     localparam [1:0] DOWN=2'd0, UP=2'd1, LEFT=2'd2, RIGHT=2'd3;
@@ -75,7 +74,7 @@ module tt_um_vga_example (
 
     // Camera top-left in world space. Modular arithmetic allows travel
     // across zero in either direction without a seam in the tile grid.
-    reg [31:0] camera_x, camera_y;
+    reg [13:0] camera_x, camera_y;
     reg [1:0] facing;
     reg walking;
     reg [3:0] walk_phase;
@@ -87,8 +86,8 @@ module tt_um_vga_example (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             vsync_d <= 1'b0;
-            camera_x <= 32'd0;
-            camera_y <= 32'd0;
+            camera_x <= 14'd0;
+            camera_y <= 14'd0;
             facing <= DOWN;
             walking <= 1'b0;
             walk_phase <= 4'd0;
@@ -96,8 +95,8 @@ module tt_um_vga_example (
             vsync_d <= vsync;
             if (frame_tick) begin
                 if (btn_home) begin
-                    camera_x <= 32'd0;
-                    camera_y <= 32'd0;
+                    camera_x <= 14'd0;
+                    camera_y <= 14'd0;
                     facing <= DOWN;
                     walking <= 1'b0;
                     walk_phase <= 4'd0;
@@ -105,13 +104,12 @@ module tt_um_vga_example (
                     facing <= requested_dir;
                     walking <= 1'b1;
                     walk_phase <= walk_phase + 4'd1;
-                    case (requested_dir)
-                        UP:    camera_y <= camera_y - 32'd1;
-                        DOWN:  camera_y <= camera_y + 32'd1;
-                        LEFT:  camera_x <= camera_x - 32'd1;
-                        RIGHT: camera_x <= camera_x + 32'd1;
-                        default: ;
-                    endcase
+                    // One shared add/subtract structure per axis.
+                    // Modular two's-complement -1 is all ones.
+                    if (requested_dir[1])
+                        camera_x <= camera_x + {{13{requested_dir == LEFT}}, 1'b1};
+                    else
+                        camera_y <= camera_y + {{13{requested_dir == UP}}, 1'b1};
                 end else begin
                     walking <= 1'b0;
                     walk_phase <= 4'd0;
@@ -123,97 +121,86 @@ module tt_um_vga_example (
     // The low two VGA bits are discarded to make crisp 4x4 pixels.
     wire [7:0] sx = pix_x[9:2];
     wire [7:0] sy = pix_y[9:2];
-    wire [31:0] wx = camera_x + {24'd0, sx};
-    wire [31:0] wy = camera_y + {24'd0, sy};
-    wire [27:0] tx = wx[31:4];
-    wire [27:0] ty = wy[31:4];
+    wire [13:0] wx = camera_x + {6'd0, sx};
+    wire [13:0] wy = camera_y + {6'd0, sy};
+    wire [9:0] tx = wx[13:4];
+    wire [9:0] ty = wy[13:4];
     wire [3:0] lx = wx[3:0];
     wire [3:0] ly = wy[3:0];
 
     // Two-bit channels: four Game Boy-inspired shades + accent colours.
-    localparam [5:0] INK    = 6'b00_01_00;
-    localparam [5:0] DARK   = 6'b01_10_00;
-    localparam [5:0] GRASS  = 6'b10_11_01;
-    localparam [5:0] LIGHT  = 6'b11_11_10;
-    localparam [5:0] GOLD   = 6'b11_10_00;
-    localparam [5:0] EARTH  = 6'b10_10_01;
-    localparam [5:0] WATER  = 6'b01_10_10;
-    localparam [5:0] FOAM   = 6'b10_11_11;
-    localparam [5:0] STONE  = 6'b10_10_10;
-    localparam [3:0] T_GRASS=0, T_TUFT=1, T_TREE=2, T_FLOWER=3,
+    localparam [3:0] INK = 4'd0;
+    localparam [3:0] DARK = 4'd1;
+    localparam [3:0] GRASS = 4'd2;
+    localparam [3:0] LIGHT = 4'd3;
+    localparam [3:0] GOLD = 4'd4;
+    localparam [3:0] EARTH = 4'd5;
+    localparam [3:0] WATER = 4'd6;
+    localparam [3:0] FOAM = 4'd7;
+    localparam [3:0] STONE = 4'd8;
+    localparam [2:0] T_GRASS=0, T_TUFT=1, T_TREE=2, T_FLOWER=3,
                      T_ROCK=4, T_WATER=5, T_PATH=6, T_FENCE=7;
 
-    // Deterministic coordinate hash. Shift/add/xor mixing; no PRNG state.
-    // Both coordinates affect every tile; walking back restores scenery.
-    function [31:0] tile_hash;
-        input [27:0] x;
-        input [27:0] y;
-        reg [31:0] a, b, h;
-        begin
-            a = {4'b0,x};
-            b = {4'b0,y};
-            h = (a + (a << 7) + (a << 15)) ^
-                (b + (b << 11) + (b << 19)) ^ 32'h9e3779b9;
-            h = h + (h << 3);
-            h = h ^ (h >> 11);
-            h = h + (h << 15);
-            h = h ^ (h >> 13);
-            tile_hash = h ^ (h >> 7);
-        end
-    endfunction
-    wire [31:0] hash = tile_hash(tx,ty);
-    // Larger 4x4-tile zones slightly vary the object distribution.
-    wire [31:0] region = tile_hash({2'b0,tx[27:2]}, {2'b0,ty[27:2]});
+    // Small combinational coordinate mixer. Fold high tile bits into
+    // low bits, then combine axes with nonlinear AND terms. No wide adders.
+    wire [3:0] mx = tx[3:0] ^ tx[7:4] ^ {tx[9:8], tx[9:8]};
+    wire [3:0] my = ty[3:0] ^ ty[7:4] ^ {ty[9:8], ty[9:8]};
+    wire [3:0] hash = mx ^ {my[1:0], my[3:2]} ^
+                      ({mx[2:0], mx[3]} & {my[0], my[3:1]}) ^
+                      {tx[6], ty[5], tx[8], ty[9]};
+    // Coarse regional variation: constant over groups of 4x4 tiles.
+    wire [2:0] region = tx[4:2] ^ ty[7:5] ^ ty[4:2] ^ tx[9:7];
     // Exactly the original 160x120 viewport is hand-authored. The
     // partial tile at the bottom is clipped at y=120, not extended.
-    wire home_pixel = (wx < 32'd160) && (wy < 32'd120);
-    reg [3:0] tile;
-    reg [39:0] home_row;
+    wire home_pixel = (wx[13:8] == 6'd0) && (wy[13:8] == 6'd0) &&
+                      (wx[7:0] < 8'd160) && (wy[7:0] < 8'd120);
+    reg [2:0] tile;
+    reg [29:0] home_row;
     always @* begin
-        home_row = 40'h0;
+        home_row = 30'd0;
         case (ty[2:0])
-            3'd0: home_row = 40'h2231021322;
-            3'd1: home_row = 40'h2000060552;
-            3'd2: home_row = 40'h2000060552;
-            3'd3: home_row = 40'h6666666666;
-            3'd4: home_row = 40'h3100660031;
-            3'd5: home_row = 40'h2700660002;
-            3'd6: home_row = 40'h2730660132;
-            3'd7: home_row = 40'h2230663222;
-            default: home_row = 40'h0;
+            3'd0: home_row = 30'b010_010_011_001_000_010_001_011_010_010;
+            3'd1: home_row = 30'b010_000_000_000_000_110_000_101_101_010;
+            3'd2: home_row = 30'b010_000_000_000_000_110_000_101_101_010;
+            3'd3: home_row = 30'b110_110_110_110_110_110_110_110_110_110;
+            3'd4: home_row = 30'b011_001_000_000_110_110_000_000_011_001;
+            3'd5: home_row = 30'b010_111_000_000_110_110_000_000_000_010;
+            3'd6: home_row = 30'b010_111_011_000_110_110_000_001_011_010;
+            3'd7: home_row = 30'b010_010_011_000_110_110_011_010_010_010;
+            default: home_row = 30'd0;
         endcase
         if (home_pixel) begin
-            // Select one nibble, leftmost map digit is tile x=0.
+            // Select one 3-bit tile index, leftmost map digit is tile x=0.
             case (tx[3:0])
-                4'd0: tile = home_row[39:36];
-                4'd1: tile = home_row[35:32];
-                4'd2: tile = home_row[31:28];
-                4'd3: tile = home_row[27:24];
-                4'd4: tile = home_row[23:20];
-                4'd5: tile = home_row[19:16];
-                4'd6: tile = home_row[15:12];
-                4'd7: tile = home_row[11:8];
-                4'd8: tile = home_row[7:4];
-                4'd9: tile = home_row[3:0];
+                4'd0: tile = home_row[29:27];
+                4'd1: tile = home_row[26:24];
+                4'd2: tile = home_row[23:21];
+                4'd3: tile = home_row[20:18];
+                4'd4: tile = home_row[17:15];
+                4'd5: tile = home_row[14:12];
+                4'd6: tile = home_row[11:9];
+                4'd7: tile = home_row[8:6];
+                4'd8: tile = home_row[5:3];
+                4'd9: tile = home_row[2:0];
                 default: tile = T_GRASS;
             endcase
         end else begin
             // Mostly open meadows, with occasional denser groves/pools.
-            case (hash[7:4])
+            case (hash)
                 4'd0,4'd1: tile = T_TREE;
                 4'd2,4'd3,4'd4: tile = T_TUFT;
                 4'd5: tile = T_FLOWER;
                 4'd6: tile = T_ROCK;
-                4'd7: tile = (region[3:1]==3'b000) ? T_WATER : T_GRASS;
-                4'd8: tile = (region[3:1]==3'b000) ? T_WATER : T_TUFT;
-                4'd9: tile = (region[3:1]==3'b001) ? T_TREE : T_GRASS;
+                4'd7: tile = (region==3'b000) ? T_WATER : T_GRASS;
+                4'd8: tile = (region==3'b000) ? T_WATER : T_TUFT;
+                4'd9: tile = (region==3'b001) ? T_TREE : T_GRASS;
                 default: tile = T_GRASS;
             endcase
         end
     end
 
     // Tile graphics. Every pixel is computed directly from tile-local x/y.
-    reg [5:0] scenery;
+    reg [3:0] scenery;
     always @* begin
         scenery = GRASS;
         case (tile)
@@ -294,10 +281,10 @@ module tt_um_vga_example (
     // Cottage: gold roof, pale wall, doorway, two dark windows.
     wire [5:0] hx = wx[5:0] - 6'd16;
     wire [5:0] hy = wy[5:0] - 6'd12;
-    wire cottage = home_pixel && wx>=32'd16 && wx<32'd52 &&
-                                   wy>=32'd12 && wy<32'd46;
+    wire cottage = home_pixel && wx[7:0]>= 8'd16 && wx[7:0]< 8'd52 &&
+                                   wy[7:0]>= 8'd12 && wy[7:0]< 8'd46;
     wire home_text;
-    reg [5:0] land;
+    reg [3:0] land;
     always @* begin
         land = scenery;
         if (cottage) begin
@@ -331,16 +318,16 @@ module tt_um_vga_example (
             end
         end
         // A little front walk joins the house to the main crossroad.
-        if (home_pixel && wx>=32'd30 && wx<=32'd37 && wy>=32'd46 && wy<32'd48)
+        if (home_pixel && wx[7:0]>= 8'd30 && wx[7:0]<= 8'd37 && wy[7:0]>= 8'd46 && wy[7:0]< 8'd48)
             land = LIGHT;
         // The home sign at (98,76) is not generated elsewhere.
-        if (home_pixel && wx>=32'd98 && wx<=32'd125 && wy>=32'd76 && wy<=32'd88) begin
+        if (home_pixel && wx[7:0]>= 8'd98 && wx[7:0]<= 8'd125 && wy[7:0]>= 8'd76 && wy[7:0]<= 8'd88) begin
             land = GOLD;
-            if (wx==32'd98 || wx==32'd125 || wy==32'd76 || wy==32'd88) land = INK;
+            if (wx[7:0]== 8'd98 || wx[7:0]== 8'd125 || wy[7:0]== 8'd76 || wy[7:0]== 8'd88) land = INK;
             else if (home_text) land = INK;
         end
-        if (home_pixel && (wx==32'd110 || wx==32'd111 || wx==32'd112) &&
-            wy>=32'd89 && wy<=32'd93) land = INK;
+        if (home_pixel && (wx[7:0]== 8'd110 || wx[7:0]== 8'd111 || wx[7:0]== 8'd112) &&
+            wy[7:0]>= 8'd89 && wy[7:0]<= 8'd93) land = INK;
     end
 
     // Tiny 3x5 bitmap letters H O M E.
@@ -369,7 +356,7 @@ module tt_um_vga_example (
             default: sign_ink=1'b0;
         endcase
     end
-    assign home_text = (wy>=32'd79 && wy<=32'd83 && wx>=32'd106 && wx<=32'd120) && sign_ink;
+    assign home_text = (wy[7:0]>= 8'd79 && wy[7:0]<= 8'd83 && wx[7:0]>= 8'd106 && wx[7:0]<= 8'd120) && sign_ink;
 
     // Original 16x16 character sprite; 0 transparent, 1 outline,
     // 2 gold clothing/hair, 3 light skin/hat. LEFT mirrors RIGHT.
@@ -397,8 +384,7 @@ module tt_um_vga_example (
                     4'd10: sprite_row = 32'h076969d0;
                     4'd11: sprite_row = 32'h016aa940;
                     4'd12: sprite_row = 32'h00555500;
-                    4'd13: sprite_row = !walking ? 32'h00696900 :
-                        (walk_phase[3] ? 32'h00696900 : 32'h00696900);
+                    4'd13: sprite_row = 32'h00696900;
                     4'd14: sprite_row = !walking ? 32'h00551500 :
                         (walk_phase[3] ? 32'h00551500 : 32'h00545500);
                     4'd15: sprite_row = !walking ? 32'h00000000 :
@@ -421,8 +407,7 @@ module tt_um_vga_example (
                     4'd10: sprite_row = 32'h077ffdd0;
                     4'd11: sprite_row = 32'h017ffd40;
                     4'd12: sprite_row = 32'h00555500;
-                    4'd13: sprite_row = !walking ? 32'h00696900 :
-                        (walk_phase[3] ? 32'h00696900 : 32'h00696900);
+                    4'd13: sprite_row = 32'h00696900;
                     4'd14: sprite_row = !walking ? 32'h00551500 :
                         (walk_phase[3] ? 32'h00551500 : 32'h00545500);
                     4'd15: sprite_row = !walking ? 32'h00000000 :
@@ -461,7 +446,7 @@ module tt_um_vga_example (
     wire [4:0] sprite_shift = {~art_x, 1'b0};
     wire [31:0] shifted_sprite = sprite_row >> sprite_shift;
     wire [1:0] sprite_pixel = shifted_sprite[1:0];
-    reg [5:0] pixel_colour;
+    reg [3:0] pixel_colour;
     always @* begin
         pixel_colour = land;
         // Small shadow under the character.
@@ -476,6 +461,24 @@ module tt_um_vga_example (
             endcase
         end
     end
-    assign {R,G,B} = video_active ? pixel_colour : 6'b0;
+    // Decode the shared palette only once, after all layer selection.
+    reg [5:0] rgb;
+    always @* begin
+        case (pixel_colour)
+            INK: rgb = 6'b00_01_00;
+            DARK: rgb = 6'b01_10_00;
+            GRASS: rgb = 6'b10_11_01;
+            LIGHT: rgb = 6'b11_11_10;
+            GOLD: rgb = 6'b11_10_00;
+            EARTH: rgb = 6'b10_10_01;
+            WATER: rgb = 6'b01_10_10;
+            FOAM: rgb = 6'b10_11_11;
+            STONE: rgb = 6'b10_10_10;
+            default: rgb = 6'b0;
+        endcase
+    end
+    assign {R,G,B} = video_active ? rgb : 6'b0;
+    wire _unused_ok = &{1'b0, ena, uio_in, ui_in[6:4],
+                         pix_x[1:0], pix_y[1:0], shifted_sprite[31:2]};
 endmodule
 `default_nettype wire
