@@ -45,7 +45,19 @@ module tt_um_vga_example (
     wire btn_down  = ui_in[3];
     wire btn_home  = ui_in[7];
 
-    wire _unused_ok = &{ena, uio_in};
+  wire _unused_ok = &{
+      1'b0,
+      ena,
+      uio_in,
+      ui_in[6:4],
+      pix_x[1:0],
+      pix_y[1:0],
+      hash[31:8],
+      hash[3:0],
+      region[31:4],
+      region[0],
+      shifted_sprite[31:2]
+  };
 
     // Cancel opposing directions. Vertical wins if both axes are pressed.
     localparam [1:0] DOWN=2'd0, UP=2'd1, LEFT=2'd2, RIGHT=2'd3;
