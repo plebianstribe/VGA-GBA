@@ -9,10 +9,12 @@
  *
  * Playground: https://vga-playground.com/
  * Replace project.v only. Keep hvsync_generator.v.
- * Direct: ui[0]=left, [1]=right, [2]=up, [3]=down, [7]=home.
- * Four-shade retro grayscale edition with tree collision and arm swing.
- * Two-bit native VGA luminance; retain the binary tile geometry, add a small
- * palette decoder, and reuse the existing two-bit sprite/landmark pipelines.
+ * Direct: ui[0]=left, [1]=right, [2]=up, [3]=down, [4]=collision enable, [7]=home.
+ * ui[4] high: trees solid; low: free movement. Active-high, synchronized.
+ * Indexed colour retro edition with tree collision and arm swing.
+ * 16-entry palette, native RGB222 (six VGA colour pins, 64 possible colours).
+ * Keep 2-bit sprite art and 2-bit landmark codes; expand colour late.
+ * Split sprite pixel mux across existing stages to reduce register width.
  * 12-bit modular world (4096x4096 logical pixels), original 16x16 artwork,
  * original home map and four-stage pixel pipeline. GF180 area/timing unverified.
  * Collision reuses the renderer in vertical blanking; no second terrain decoder.
@@ -59,13 +61,13 @@ module tt_um_gba_yellow (
     assign uio_oe = 8'b0;
 
     // Direct active-high inputs, synchronized to the pixel clock.
-    reg [4:0] buttons_meta, buttons;
+    reg [5:0] buttons_meta, buttons;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            buttons_meta <= 5'b0;
-            buttons <= 5'b0;
+            buttons_meta <= 6'b0;
+            buttons <= 6'b0;
         end else begin
-            buttons_meta <= {ui_in[7], ui_in[3:0]};
+            buttons_meta <= {ui_in[7], ui_in[4:0]};
             buttons <= buttons_meta;
         end
     end
@@ -73,7 +75,8 @@ module tt_um_gba_yellow (
     wire btn_right = buttons[1];
     wire btn_up    = buttons[2];
     wire btn_down  = buttons[3];
-    wire btn_home  = buttons[4];
+    wire btn_collision = buttons[4];
+    wire btn_home  = buttons[5];
 
     // Cancel opposing directions. Vertical wins if both axes are pressed.
     localparam [1:0] DOWN=2'd0, UP=2'd1, LEFT=2'd2, RIGHT=2'd3;
@@ -180,17 +183,15 @@ module tt_um_gba_yellow (
     wire [7:0] tx = wx[11:4];
     wire [7:0] ty = wy[11:4];
 
-    // Binary terrain geometry remains identical to the passing B&W design.
-    // A small tile-dependent palette below converts this mask to true grayscale.
-    localparam INK = 1'd0;
-    localparam DARK = 1'd0;
-    localparam GRASS = 1'd1;
-    localparam LIGHT = 1'd1;
-    localparam GOLD = 1'd1;
-    localparam EARTH = 1'd0;
-    localparam WATER = 1'd0;
-    localparam FOAM = 1'd1;
-    localparam STONE = 1'd1;
+    // Shared material indices. RGB222 conversion occurs only at stage 4.
+    // Indices 9..15 are the seven opaque sprite codes with bit 3 set.
+    // This encoding eliminates a sprite-to-material lookup at stage 4.
+    localparam [3:0] C_GRASS=4'd0, C_GRASS_DARK=4'd1, C_TREE=4'd2,
+                     C_LEAF=4'd3, C_SAND=4'd4, C_ROCK=4'd5,
+                     C_WATER=4'd6, C_FOAM=4'd7, C_YELLOW=4'd8,
+                     C_INK=4'd9, C_BLUE=4'd10, C_CREAM=4'd11,
+                     C_RED=4'd12, C_SHADOW=4'd13, C_BARK=4'd14,
+                     C_WHITE=4'd15;
     localparam [2:0] T_GRASS=0, T_TUFT=1, T_TREE=2, T_FLOWER=3,
                      T_ROCK=4, T_WATER=5, T_PATH=6, T_FENCE=7;
 
@@ -272,16 +273,19 @@ module tt_um_gba_yellow (
 
     // First probe is now in tile_q; second is at the shared decoder output.
     // The camera only consumes this result on movement_tick, in blanking.
-    assign tree_blocked = (tile_q == T_TREE) || (tile == T_TREE);
+    // Only enforce the probe result when the synchronized switch is high.
+    // Probes continue in blanking even when disabled: no extra state or mux.
+    assign tree_blocked = btn_collision && ((tile_q == T_TREE) || (tile == T_TREE));
 
-    // Tile graphics. Every pixel is computed directly from tile-local x/y.
-    reg scenery;
+    // Tile artwork: retain the original geometry and directly assign compact
+    // materials. No secondary grayscale/glint decoder or RGB-wide renderer.
+    reg [3:0] scenery;
     always @* begin
-        scenery = GRASS;
+        scenery = C_GRASS;
         case (tile_q)
             T_GRASS: begin
                 if (((lx_q==3)&&(ly_q==5)) || ((lx_q==12)&&(ly_q==11)))
-                    scenery = DARK;
+                    scenery = C_GRASS_DARK;
             end
             T_TUFT: begin
                 if (((ly_q==5)&&(lx_q==2 || lx_q==6 || lx_q==10 || lx_q==14)) ||
@@ -289,86 +293,67 @@ module tt_um_gba_yellow (
                     ((ly_q==7)&&(lx_q==4 || lx_q==12)) ||
                     ((ly_q==11)&&(lx_q==1 || lx_q==5 || lx_q==9 || lx_q==13)) ||
                     ((ly_q==12)&&(lx_q==2 || lx_q==4 || lx_q==10 || lx_q==12)) ||
-                    ((ly_q==13)&&(lx_q==3 || lx_q==11))) scenery = DARK;
+                    ((ly_q==13)&&(lx_q==3 || lx_q==11))) scenery = C_GRASS_DARK;
             end
             T_TREE: begin
-                // Trunk, shadow, rounded stepped canopy, highlight.
-                if (ly_q>=13 && ly_q<=14 && lx_q>=3 && lx_q<=12) scenery = DARK;
+                if (ly_q>=13 && ly_q<=14 && lx_q>=3 && lx_q<=12) scenery = C_GRASS_DARK;
                 if (ly_q>=10 && ly_q<=13 && lx_q>=6 && lx_q<=9) begin
-                    scenery = INK;
-                    if (lx_q==7 || lx_q==8) scenery = EARTH;
+                    scenery = C_INK;
+                    if (lx_q==7 || lx_q==8) scenery = C_BARK;
                 end
                 if ((ly_q>=2 && ly_q<=10 && lx_q>=2 && lx_q<=13) ||
                     (ly_q>=1 && ly_q<=11 && lx_q>=4 && lx_q<=11)) begin
-                    scenery = INK;
+                    scenery = C_INK;
                     if ((ly_q>=3 && ly_q<=9 && lx_q>=3 && lx_q<=12) ||
                         (ly_q>=2 && ly_q<=10 && lx_q>=5 && lx_q<=10)) begin
-                        scenery = DARK;
+                        scenery = C_TREE;
                         if ((ly_q>=3 && ly_q<=6 && lx_q>=4 && lx_q<=10) ||
-                            (ly_q==7 && lx_q>=5 && lx_q<=8)) scenery = GRASS;
+                            (ly_q==7 && lx_q>=5 && lx_q<=8)) scenery = C_LEAF;
                         if ((ly_q==4 && lx_q>=5 && lx_q<=7) ||
-                            (ly_q==5 && lx_q==4)) scenery = LIGHT;
-                        if (ly_q==8 && (lx_q==4 || lx_q==9 || lx_q==11)) scenery = INK;
+                            (ly_q==5 && lx_q==4)) scenery = C_GRASS;
+                        if (ly_q==8 && (lx_q==4 || lx_q==9 || lx_q==11)) scenery = C_INK;
                     end
                 end
             end
             T_FLOWER: begin
                 if ((lx_q==4 && ly_q>=6 && ly_q<=10) || (lx_q==11 && ly_q>=10 && ly_q<=14))
-                    scenery = DARK;
+                    scenery = C_GRASS_DARK;
                 if ((lx_q>=3 && lx_q<=5 && ly_q>=3 && ly_q<=5) ||
-                    (lx_q>=10 && lx_q<=12 && ly_q>=7 && ly_q<=9)) scenery = INK;
-                if ((lx_q==4 && ly_q==4) || (lx_q==11 && ly_q==8)) scenery = LIGHT;
-                if ((lx_q==3 && ly_q==8) || (lx_q==12 && ly_q==12)) scenery = DARK;
+                    (lx_q>=10 && lx_q<=12 && ly_q>=7 && ly_q<=9)) scenery = C_RED;
+                if ((lx_q==4 && ly_q==4) || (lx_q==11 && ly_q==8)) scenery = C_YELLOW;
+                if ((lx_q==3 && ly_q==8) || (lx_q==12 && ly_q==12)) scenery = C_GRASS_DARK;
             end
             T_ROCK: begin
                 if ((lx_q>=3 && lx_q<=12 && ly_q>=7 && ly_q<=12) ||
                     (lx_q>=5 && lx_q<=10 && ly_q>=5 && ly_q<=13)) begin
-                    scenery = INK;
-                    if (lx_q>=4 && lx_q<=11 && ly_q>=8 && ly_q<=11) scenery = STONE;
-                    if (lx_q>=6 && lx_q<=9 && ly_q>=6 && ly_q<=9) scenery = LIGHT;
-                    if (ly_q==11 && lx_q>=8 && lx_q<=11) scenery = EARTH;
+                    scenery = C_INK;
+                    if (lx_q>=4 && lx_q<=11 && ly_q>=8 && ly_q<=11) scenery = C_ROCK;
+                    if (lx_q>=6 && lx_q<=9 && ly_q>=6 && ly_q<=9) scenery = C_WHITE;
+                    if (ly_q==11 && lx_q>=8 && lx_q<=11) scenery = C_SHADOW;
                 end
             end
             T_WATER: begin
-                scenery = WATER;
+                scenery = C_WATER;
                 if ((ly_q==3 && lx_q>=2 && lx_q<=7) || (ly_q==11 && lx_q>=8 && lx_q<=13))
-                    scenery = FOAM;
+                    scenery = C_FOAM;
                 if ((ly_q==4 && lx_q>=5 && lx_q<=9) || (ly_q==12 && lx_q>=11 && lx_q<=14))
-                    scenery = FOAM;
+                    scenery = C_FOAM;
             end
             T_PATH: begin
-                scenery = LIGHT;
+                scenery = C_SAND;
                 if ((lx_q==2 && ly_q==5) || (lx_q==10 && ly_q==13) ||
-                    (lx_q==13 && ly_q==3)) scenery = EARTH;
+                    (lx_q==13 && ly_q==3)) scenery = C_BARK;
             end
             T_FENCE: begin
-                if ((ly_q>=5 && ly_q<=6) || (ly_q>=10 && ly_q<=11)) scenery = EARTH;
+                if ((ly_q>=5 && ly_q<=6) || (ly_q>=10 && ly_q<=11)) scenery = C_BARK;
                 if (lx_q>=6 && lx_q<=9 && ly_q>=3 && ly_q<=13) begin
-                    scenery = INK;
-                    if (lx_q==7 || lx_q==8) scenery = GOLD;
+                    scenery = C_INK;
+                    if (lx_q==7 || lx_q==8) scenery = C_SAND;
                 end
             end
-            default: scenery = GRASS;
+            default: scenery = C_GRASS;
         endcase
     end
-
-    // Four physical shades: 00 black, 01 dark gray, 10 light gray, 11 white.
-    // The original binary masks provide the most significant shade bit.
-    // Grass and water shadows are soft; trees, rocks and fences retain black
-    // outlines. Paths and water ripples are white. A few existing art details
-    // are picked out in white without widening the whole terrain renderer.
-    wire soft_dark = (tile_q[2:1] == 2'b00) ||
-                     (tile_q == T_WATER) || (tile_q == T_PATH);
-    wire tree_glint = (tile_q == T_TREE) &&
-                      ((ly_q == 4 && lx_q >= 5 && lx_q <= 7) ||
-                       (ly_q == 5 && lx_q == 4));
-    wire flower_glint = (tile_q == T_FLOWER) &&
-                        ((lx_q == 4 && ly_q == 4) || (lx_q == 11 && ly_q == 8));
-    wire rock_glint = (tile_q == T_ROCK) &&
-                      (lx_q >= 6 && lx_q <= 9 && ly_q >= 6 && ly_q <= 9);
-    wire bright_white = (tile_q == T_WATER) || (tile_q == T_PATH) ||
-                        tree_glint || flower_glint || rock_glint;
-    wire [1:0] scenery_gray = {scenery, scenery ? bright_white : soft_dark};
 
     // Unique home landmarks, clipped to the initial screen in WORLD space.
     // Cottage: gold roof, pale wall, doorway, two dark windows.
@@ -377,8 +362,8 @@ module tt_um_gba_yellow (
     wire cottage = home_q && home_wx>= 8'd16 && home_wx< 8'd52 &&
                                    home_wy>= 8'd12 && home_wy< 8'd46;
     wire home_text;
-    // Compact landmark code: 00 transparent, 01 black, 10 light gray,
-    // 11 white. Keeping transparency in the palette avoids a third flop.
+    // Compact landmark code: 00 transparent, 01 black, 10 warm brown,
+    // 11 cream. Keeping transparency in the code avoids a third flop.
     localparam [1:0] LM_INK=2'd1, LM_GRAY=2'd2, LM_WHITE=2'd3;
     reg [1:0] landmark;
     always @* begin
@@ -455,7 +440,7 @@ module tt_um_gba_yellow (
     assign home_text = (home_wy>= 8'd79 && home_wy<= 8'd83 && home_wx>= 8'd106 && home_wx<= 8'd120) && sign_ink;
 
     // Original 16x16 character sprite; 0 transparent, 1 outline,
-    // 2 gold clothing/hair, 3 light skin/hat. LEFT mirrors RIGHT.
+    // 2 clothing/hair, 3 skin/hat/trousers (coloured by row band). LEFT mirrors RIGHT.
     // The character remains at screen centre (80,60), never world-fixed.
     wire sprite_area = sx>=8'd72 && sx<8'd88 && sy>=8'd52 && sy<8'd68;
     wire [3:0] spx = sx[3:0] - 4'd8;
@@ -475,8 +460,8 @@ module tt_um_gba_yellow (
                     4'd2: sprite_row = 32'h017ffd40;
                     4'd3: sprite_row = 32'h01ffff40;
                     4'd4: sprite_row = facing[0] ? 32'h01555540 : 32'h05555550;
-                    4'd5: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h01dff740;
-                    4'd6: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h01ffff40;
+                    4'd5: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h0077dd00;
+                    4'd6: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h007ffd00;
                     4'd7: sprite_row = 32'h00555500;
                     4'd8: sprite_row = walking ? 32'h006aa9d0 : 32'h016aa940;
                     4'd9: sprite_row = walking ? (facing[0] ? 32'h005555d0 : 32'h006aa9d0) : (facing[0] ? 32'h075555d0 : 32'h076aa9d0);
@@ -516,55 +501,86 @@ module tt_um_gba_yellow (
             default: sprite_row = 32'd0;
         endcase
     end
-    // Stage 1 (sprite): register scanline and column before the pixel mux.
-    reg [31:0] sprite_row_q;
-    reg [3:0] art_x_q;
+    // Stage 1 (sprite): select the eight-pixel half before the register.
+    // This cuts the 32-bit row register to 16 bits and splits the mux across
+    // the same pipeline stages. All original artwork bits are unchanged.
+    reg [15:0] sprite_half_q;
+    reg [2:0] art_x_q;
+    reg [1:0] sprite_band_q;
     reg sprite_area_q, shadow_q;
     always @(posedge clk) begin
-        sprite_row_q <= sprite_row;
-        art_x_q <= art_x;
+        sprite_half_q <= art_x[3] ? sprite_row[15:0] : sprite_row[31:16];
+        art_x_q <= art_x[2:0];
+        sprite_band_q <= spy[3:2];
         sprite_area_q <= sprite_area;
         shadow_q <= (sx>=8'd75 && sx<=8'd84 && sy>=8'd65 && sy<=8'd67);
     end
-    wire [1:0] sprite_pixel = sprite_row_q[{~art_x_q, 1'b0} +: 2];
+    wire [1:0] sprite_pixel = sprite_half_q[{~art_x_q, 1'b0} +: 2];
 
-    // Stage 2 (sprite): preserve the original 2-bit artwork index.
-    // 00 transparent, 01 black outline, 10 dark gray clothes/shadow,
-    // 11 white skin/hat/trousers. Light trousers and black boots contrast
-    // with the existing dark gray shadow, without a new colour or register.
-    reg [1:0] sprite_overlay_q;
+    // Stage 2: small sprite overlay code (0 = transparent). The original
+    // 2-bit art ROM is retained; row bands distinguish cap, hair and legs.
+    // Shadow is independent of clothing for leg contrast.
+    reg [2:0] sprite_overlay_q;
     always @(posedge clk) begin
-        if (sprite_area_q && (sprite_pixel != 2'd0))
-            sprite_overlay_q <= sprite_pixel;
-        else if (shadow_q)
-            sprite_overlay_q <= 2'd2;
+        if (sprite_area_q && (sprite_pixel != 2'd0)) begin
+            case (sprite_pixel)
+                2'd1: sprite_overlay_q <= 3'd1; // outline
+                2'd2: sprite_overlay_q <= (sprite_band_q == 2'd1) ? 3'd6 : 3'd2;
+                2'd3: sprite_overlay_q <= (sprite_band_q == 2'd0) ? 3'd4 :
+                                          (sprite_band_q == 2'd3) ? 3'd7 : 3'd3;
+                default: sprite_overlay_q <= 3'd0;
+            endcase
+        end else if (shadow_q)
+            sprite_overlay_q <= 3'd5;
         else
-            sprite_overlay_q <= 2'b00;
+            sprite_overlay_q <= 3'd0;
     end
 
-    // Stage 3: render scenery and landmarks in parallel, not in series.
-    reg [1:0] scenery_q;
-    reg [1:0] landmark_q, sprite_overlay_d;
+    // Stage 3: render scenery and landmarks in parallel. Only material
+    // indices cross this stage; RGB is not propagated through each layer.
+    reg [3:0] scenery_q;
+    reg [1:0] landmark_q;
+    reg [2:0] sprite_overlay_d;
     always @(posedge clk) begin
-        scenery_q <= scenery_gray;
+        scenery_q <= scenery;
         landmark_q <= landmark;
         sprite_overlay_d <= sprite_overlay_q;
     end
 
-    // Stage 4: select the topmost opaque layer and register the VGA pixel.
-    reg [1:0] pixel_colour;
-    always @(posedge clk) begin
-        if (sprite_overlay_d != 2'd0)
-            pixel_colour <= {&sprite_overlay_d, sprite_overlay_d[1]};
-        else if (landmark_q != 2'd0)
-            pixel_colour <= {landmark_q[1], &landmark_q};
-        else pixel_colour <= scenery_q;
+    // Stage 4: compose the indexed layers and decode the single palette.
+    // Landmark code 1/2/3 maps directly to material 9/14/11.
+    wire [3:0] landmark_material = {1'b1, ~landmark_q[0], landmark_q[1], landmark_q[0]};
+    wire [3:0] material = (sprite_overlay_d != 3'd0) ? {1'b1, sprite_overlay_d} :
+                          (landmark_q != 2'd0) ? landmark_material : scenery_q;
+    // Native 2 bits per R/G/B channel: 0, 85, 170, 255 nominal intensity.
+    // Palette constants are deliberately simple; synthesis implements a
+    // small combinational decoder, not a RAM or an external lookup table.
+    reg [5:0] rgb_next;
+    always @* begin
+        case (material)
+            C_INK:        rgb_next = 6'b00_00_00;
+            C_GRASS:      rgb_next = 6'b10_11_01;
+            C_GRASS_DARK: rgb_next = 6'b01_10_01;
+            C_TREE:       rgb_next = 6'b00_01_00;
+            C_LEAF:       rgb_next = 6'b01_10_00;
+            C_BARK:       rgb_next = 6'b10_01_00;
+            C_SAND:       rgb_next = 6'b11_10_01;
+            C_ROCK:       rgb_next = 6'b10_10_10;
+            C_WATER:      rgb_next = 6'b00_01_10;
+            C_FOAM:       rgb_next = 6'b01_11_11;
+            C_RED:        rgb_next = 6'b11_01_01;
+            C_YELLOW:     rgb_next = 6'b11_11_01;
+            C_CREAM:      rgb_next = 6'b11_11_10;
+            C_BLUE:       rgb_next = 6'b01_01_10;
+            C_SHADOW:     rgb_next = 6'b01_01_01;
+            C_WHITE:      rgb_next = 6'b11_11_11;
+            default:      rgb_next = 6'b00_00_00;
+        endcase
     end
-    wire [1:0] gray = active_pipe[3] ? pixel_colour : 2'b00;
-    assign R = gray;
-    assign G = gray;
-    assign B = gray;
-    wire _unused_ok = &{1'b0, ena, uio_in, ui_in[6:4],
+    reg [5:0] pixel_colour;
+    always @(posedge clk) pixel_colour <= rgb_next;
+    assign {R,G,B} = active_pipe[3] ? pixel_colour : 6'b0;
+    wire _unused_ok = &{1'b0, ena, uio_in, ui_in[6:5],
                          pix_x[1:0], pix_y[1:0]};
 endmodule
 `default_nettype wire
