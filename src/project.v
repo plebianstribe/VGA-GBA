@@ -10,11 +10,12 @@
  * Playground: https://vga-playground.com/
  * Replace project.v only. Keep hvsync_generator.v.
  * Direct: ui[0]=left, [1]=right, [2]=up, [3]=down, [7]=home.
- * Four-shade retro grayscale edition, derived from the passing B&W source.
+ * Four-shade retro grayscale edition with tree collision and arm swing.
  * Two-bit native VGA luminance; retain the binary tile geometry, add a small
  * palette decoder, and reuse the existing two-bit sprite/landmark pipelines.
  * 12-bit modular world (4096x4096 logical pixels), original 16x16 artwork,
  * original home map and four-stage pixel pipeline. GF180 area/timing unverified.
+ * Collision reuses the renderer in vertical blanking; no second terrain decoder.
  *
  * 640x480 VGA, 160x120 logical pixels, 4x integer scaling.
  * No framebuffer, CPU, external RAM, division or multiplication.
@@ -94,8 +95,15 @@ module tt_um_gba_yellow (
     reg [1:0] facing;
     reg walking;
     reg [3:0] walk_phase;
-    reg vsync_d;
-    wire frame_tick = vsync & ~vsync_d;
+    // Reuse the existing sync pipeline to schedule two collision samples.
+    // At the rising VSYNC edge latch the input; the next two clocks probe
+    // the leading foot corners, and the fourth clock commits movement.
+    wire frame_tick = vsync & ~vs_pipe[0];
+    wire collision_probe = vs_pipe[0] & ~vs_pipe[2];
+    wire collision_second = vs_pipe[1];
+    wire movement_tick = vs_pipe[2] & ~vs_pipe[3];
+    wire tree_blocked;
+    wire [11:0] stepped_camera;
 
     function [11:0] camera_step;
         input [11:0] p;
@@ -112,18 +120,20 @@ module tt_um_gba_yellow (
         end
     endfunction
 
+    // Share one increment/decrement network across the two camera axes.
+    assign stepped_camera = camera_step(facing[1] ? camera_x : camera_y,
+                                        facing[1] ^ facing[0]);
+
     // All state uses the pixel clock. Update once per frame in blanking.
     // One logical pixel/frame = 4 VGA pixels/frame at nominal 60 Hz.
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            vsync_d <= 1'b0;
             camera_x <= 12'd0;
             camera_y <= 12'd0;
             facing <= DOWN;
             walking <= 1'b0;
             walk_phase <= 4'd0;
         end else begin
-            vsync_d <= vsync;
             if (frame_tick) begin
                 if (btn_home) begin
                     camera_x <= 12'd0;
@@ -135,16 +145,16 @@ module tt_um_gba_yellow (
                     facing <= requested_dir;
                     walking <= 1'b1;
                     walk_phase <= walk_phase + 4'd1;
-                    // One shared add/subtract structure per axis.
-                    // Modular two's-complement -1 is all ones.
-                    if (requested_dir[1])
-                        camera_x <= camera_step(camera_x, requested_dir == LEFT);
-                    else
-                        camera_y <= camera_step(camera_y, requested_dir == UP);
                 end else begin
                     walking <= 1'b0;
                     walk_phase <= 4'd0;
                 end
+            end else if (movement_tick && walking && !tree_blocked) begin
+                // Animation follows held input even when the camera cannot move.
+                if (facing[1])
+                    camera_x <= stepped_camera;
+                else
+                    camera_y <= stepped_camera;
             end
         end
     end
@@ -152,16 +162,23 @@ module tt_um_gba_yellow (
     // The low two VGA bits are discarded to make crisp 4x4 pixels.
     wire [7:0] sx = pix_x[9:2];
     wire [7:0] sy = pix_y[9:2];
-    // Stage 1: world coordinates. No tile decoding on the adder path.
+    // The foot hitbox is x=76..83, y=62..66 (screen logical pixels).
+    // Probe the two endpoints of its leading edge, one pixel ahead.
+    // Each edge is shorter than a tile; the two samples cover every tile
+    // touched, including the half-tile at the home-map bottom boundary.
+    // Constants are chosen by the latched direction, not live inputs.
+    wire [7:0] probe_x = facing[1] ? (facing[0] ? 8'd84 : 8'd75) :
+                                     (collision_second ? 8'd83 : 8'd76);
+    wire [7:0] probe_y = facing[1] ? (collision_second ? 8'd66 : 8'd62) :
+                                     (facing[0] ? 8'd61 : 8'd67);
+    // Stage 1: share the existing coordinate adders, only in blanking.
     reg [11:0] wx, wy;
     always @(posedge clk) begin
-        wx <= camera_x + {4'd0, sx};
-        wy <= camera_y + {4'd0, sy};
+        wx <= camera_x + {4'd0, (collision_probe ? probe_x : sx)};
+        wy <= camera_y + {4'd0, (collision_probe ? probe_y : sy)};
     end
     wire [7:0] tx = wx[11:4];
     wire [7:0] ty = wy[11:4];
-    wire [3:0] lx = wx[3:0];
-    wire [3:0] ly = wy[3:0];
 
     // Binary terrain geometry remains identical to the passing B&W design.
     // A small tile-dependent palette below converts this mask to true grayscale.
@@ -191,35 +208,40 @@ module tt_um_gba_yellow (
     wire home_pixel = (wx[11:8] == 4'd0) && (wy[11:8] == 4'd0) &&
                       (wx[7:0] < 8'd160) && (wy[7:0] < 8'd120);
     reg [2:0] tile;
-    reg [29:0] home_row;
+    // Same 80 home tiles as before. Decode shared row/column groups
+    // directly, rather than construct a 30-bit row and mux ten columns.
+    // x>=10 is a don't-care: home_pixel excludes those columns.
+    wire [2:0] home_tile;
+    wire row0 = ty[2:0] == 3'd0;
+    wire row12 = (ty[2:0] == 3'd1) || (ty[2:0] == 3'd2);
+    wire row3 = ty[2:0] == 3'd3;
+    wire row4 = ty[2:0] == 3'd4;
+    wire row5 = ty[2:0] == 3'd5;
+    wire row6 = ty[2:0] == 3'd6;
+    wire row7 = ty[2:0] == 3'd7;
+    wire col1 = tx[3:0] == 4'd1;
+    wire col2 = !tx[0] && tx[1] && !tx[2];
+    wire col78 = (tx[3] && !tx[0]) || (tx[0] && tx[1] && tx[2]);
+    wire col45 = tx[2] && !tx[1];
+    assign home_tile[0] = (row0 && tx[1]) ||
+                          ((row12 || row6) && col78) ||
+                          (row4 && !tx[1] && !tx[2]) ||
+                          ((row5 || row6) && col1) ||
+                          (row6 && col2) || (row7 && tx[1] && !tx[0]);
+    assign home_tile[1] = (row0 && (tx[0] || !tx[2]) &&
+                                   (tx[2] || !tx[0] || !tx[1])) ||
+                          (row12 && !tx[1] && (tx[0] || !tx[2]) &&
+                                    (tx[0] || !tx[3]) && (tx[2] || tx[3] || !tx[0])) ||
+                          row3 || (row4 && !tx[1] && (tx[2] || !tx[0])) ||
+                          (row5 && !tx[1] && (tx[0] || !tx[3])) ||
+                          (row6 && (!tx[1] || (!tx[0] && !tx[2]))) ||
+                          (row7 && (tx[2] || !tx[0] || !tx[1]));
+    assign home_tile[2] = (row12 && ((tx[0] && tx[2]) || (tx[3] && !tx[0]))) ||
+                          row3 || ((row4 || row7) && col45) ||
+                          ((row5 || row6) && (col1 || col45));
     always @* begin
-        home_row = 30'd0;
-        case (ty[2:0])
-            3'd0: home_row = 30'b010_010_011_001_000_010_001_011_010_010;
-            3'd1: home_row = 30'b010_000_000_000_000_110_000_101_101_010;
-            3'd2: home_row = 30'b010_000_000_000_000_110_000_101_101_010;
-            3'd3: home_row = 30'b110_110_110_110_110_110_110_110_110_110;
-            3'd4: home_row = 30'b011_001_000_000_110_110_000_000_011_001;
-            3'd5: home_row = 30'b010_111_000_000_110_110_000_000_000_010;
-            3'd6: home_row = 30'b010_111_011_000_110_110_000_001_011_010;
-            3'd7: home_row = 30'b010_010_011_000_110_110_011_010_010_010;
-            default: home_row = 30'd0;
-        endcase
         if (home_pixel) begin
-            // Select one 3-bit tile index, leftmost map digit is tile x=0.
-            case (tx[3:0])
-                4'd0: tile = home_row[29:27];
-                4'd1: tile = home_row[26:24];
-                4'd2: tile = home_row[23:21];
-                4'd3: tile = home_row[20:18];
-                4'd4: tile = home_row[17:15];
-                4'd5: tile = home_row[14:12];
-                4'd6: tile = home_row[11:9];
-                4'd7: tile = home_row[8:6];
-                4'd8: tile = home_row[5:3];
-                4'd9: tile = home_row[2:0];
-                default: tile = T_GRASS;
-            endcase
+            tile = home_tile;
         end else begin
             // Mostly open meadows, with occasional denser groves/pools.
             case (hash)
@@ -237,17 +259,20 @@ module tt_um_gba_yellow (
 
     // Stage 2: retain the selected tile and home coordinates.
     reg [2:0] tile_q;
-    reg [3:0] lx_q, ly_q;
     reg [7:0] home_wx, home_wy;
+    wire [3:0] lx_q = home_wx[3:0];
+    wire [3:0] ly_q = home_wy[3:0];
     reg home_q;
     always @(posedge clk) begin
         tile_q <= tile;
-        lx_q <= lx;
-        ly_q <= ly;
         home_wx <= wx[7:0];
         home_wy <= wy[7:0];
         home_q <= home_pixel;
     end
+
+    // First probe is now in tile_q; second is at the shared decoder output.
+    // The camera only consumes this result on movement_tick, in blanking.
+    assign tree_blocked = (tile_q == T_TREE) || (tile == T_TREE);
 
     // Tile graphics. Every pixel is computed directly from tile-local x/y.
     reg scenery;
@@ -435,54 +460,32 @@ module tt_um_gba_yellow (
     wire sprite_area = sx>=8'd72 && sx<8'd88 && sy>=8'd52 && sy<8'd68;
     wire [3:0] spx = sx[3:0] - 4'd8;
     wire [3:0] spy = sy[3:0] - 4'd4;
-    wire [3:0] art_x = (facing==LEFT) ? ~spx : spx;
+    // Both vertical views share one asymmetric stride, mirrored each phase.
+    // All head and torso rows are symmetric, so only arms/feet appear to move.
+    wire mirror_art = (facing == LEFT) || (!facing[1] && walking && !walk_phase[3]);
+    wire [3:0] art_x = mirror_art ? ~spx : spx;
     reg [31:0] sprite_row;
     always @* begin
         sprite_row = 32'd0;
         case (facing)
-            DOWN: begin
+            DOWN, UP: begin
                 case (spy)
                     4'd0: sprite_row = 32'h00000000;
                     4'd1: sprite_row = 32'h00155400;
                     4'd2: sprite_row = 32'h017ffd40;
                     4'd3: sprite_row = 32'h01ffff40;
-                    4'd4: sprite_row = 32'h05555550;
-                    4'd5: sprite_row = 32'h01dff740;
-                    4'd6: sprite_row = 32'h01ffff40;
-                    4'd7: sprite_row = 32'h007ffd00;
-                    4'd8: sprite_row = 32'h016aa940;
-                    4'd9: sprite_row = 32'h076aa9d0;
-                    4'd10: sprite_row = 32'h076969d0;
-                    4'd11: sprite_row = 32'h016aa940;
-                    4'd12: sprite_row = 32'h00555500;
-                    4'd13: sprite_row = 32'h00696900;
-                    4'd14: sprite_row = !walking ? 32'h00551500 :
-                        (walk_phase[3] ? 32'h00551500 : 32'h00545500);
-                    4'd15: sprite_row = !walking ? 32'h00000000 :
-                        (walk_phase[3] ? 32'h00540000 : 32'h00001500);
-                    default: sprite_row = 32'd0;
-                endcase
-            end
-            UP: begin
-                case (spy)
-                    4'd0: sprite_row = 32'h00000000;
-                    4'd1: sprite_row = 32'h00155400;
-                    4'd2: sprite_row = 32'h017ffd40;
-                    4'd3: sprite_row = 32'h01ffff40;
-                    4'd4: sprite_row = 32'h01555540;
-                    4'd5: sprite_row = 32'h01aaaa40;
-                    4'd6: sprite_row = 32'h01aaaa40;
+                    4'd4: sprite_row = facing[0] ? 32'h01555540 : 32'h05555550;
+                    4'd5: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h01dff740;
+                    4'd6: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h01ffff40;
                     4'd7: sprite_row = 32'h00555500;
-                    4'd8: sprite_row = 32'h016aa940;
-                    4'd9: sprite_row = 32'h075555d0;
-                    4'd10: sprite_row = 32'h077ffdd0;
-                    4'd11: sprite_row = 32'h017ffd40;
+                    4'd8: sprite_row = walking ? 32'h006aa9d0 : 32'h016aa940;
+                    4'd9: sprite_row = walking ? (facing[0] ? 32'h005555d0 : 32'h006aa9d0) : (facing[0] ? 32'h075555d0 : 32'h076aa9d0);
+                    4'd10: sprite_row = facing[0] ? 32'h077ffdd0 : 32'h076969d0;
+                    4'd11: sprite_row = walking ? (facing[0] ? 32'h077ffd00 : 32'h076aa900) : (facing[0] ? 32'h017ffd40 : 32'h016aa940);
                     4'd12: sprite_row = 32'h00555500;
-                    4'd13: sprite_row = 32'h00696900;
-                    4'd14: sprite_row = !walking ? 32'h00551500 :
-                        (walk_phase[3] ? 32'h00551500 : 32'h00545500);
-                    4'd15: sprite_row = !walking ? 32'h00000000 :
-                        (walk_phase[3] ? 32'h00540000 : 32'h00001500);
+                    4'd13: sprite_row = 32'h007d7d00;
+                    4'd14: sprite_row = walking ? 32'h00551500 : 32'h00555500;
+                    4'd15: sprite_row = walking ? 32'h00540000 : 32'h00000000;
                     default: sprite_row = 32'd0;
                 endcase
             end
@@ -501,8 +504,8 @@ module tt_um_gba_yellow (
                     4'd10: sprite_row = 32'h01f69d00;
                     4'd11: sprite_row = 32'h00569400;
                     4'd12: sprite_row = 32'h00155400;
-                    4'd13: sprite_row = !walking ? 32'h001a6900 :
-                        (walk_phase[3] ? 32'h00690690 : 32'h00069000);
+                    4'd13: sprite_row = !walking ? 32'h001f7d00 :
+                        (walk_phase[3] ? 32'h007d07d0 : 32'h0007d000);
                     4'd14: sprite_row = !walking ? 32'h00155500 :
                         (walk_phase[3] ? 32'h01540550 : 32'h00155400);
                     4'd15: sprite_row = !walking ? 32'h00000000 :
@@ -527,7 +530,8 @@ module tt_um_gba_yellow (
 
     // Stage 2 (sprite): preserve the original 2-bit artwork index.
     // 00 transparent, 01 black outline, 10 dark gray clothes/shadow,
-    // 11 white skin/hat. No extra sprite pipeline registers.
+    // 11 white skin/hat/trousers. Light trousers and black boots contrast
+    // with the existing dark gray shadow, without a new colour or register.
     reg [1:0] sprite_overlay_q;
     always @(posedge clk) begin
         if (sprite_area_q && (sprite_pixel != 2'd0))
