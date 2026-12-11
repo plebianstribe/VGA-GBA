@@ -10,9 +10,11 @@
  * Playground: https://vga-playground.com/
  * Replace project.v only. Keep hvsync_generator.v.
  * Direct: ui[0]=left, [1]=right, [2]=up, [3]=down, [7]=home.
- * Area-optimized strict black/white edition: 14-bit modular world, small hash,
- * original 16x16 artwork and home map, four-stage pixel pipeline.
- * Timing and physical area require verification in the GF180 GDS flow.
+ * Four-shade retro grayscale edition, derived from the passing B&W source.
+ * Two-bit native VGA luminance; retain the binary tile geometry, add a small
+ * palette decoder, and reuse the existing two-bit sprite/landmark pipelines.
+ * 12-bit modular world (4096x4096 logical pixels), original 16x16 artwork,
+ * original home map and four-stage pixel pipeline. GF180 area/timing unverified.
  *
  * 640x480 VGA, 160x120 logical pixels, 4x integer scaling.
  * No framebuffer, CPU, external RAM, division or multiplication.
@@ -88,24 +90,24 @@ module tt_um_gba_yellow (
 
     // Camera top-left in world space. Modular arithmetic allows travel
     // across zero in either direction without a seam in the tile grid.
-    reg [13:0] camera_x, camera_y;
+    reg [11:0] camera_x, camera_y;
     reg [1:0] facing;
     reg walking;
     reg [3:0] walk_phase;
     reg vsync_d;
     wire frame_tick = vsync & ~vsync_d;
 
-    function [13:0] camera_step;
-        input [13:0] p;
+    function [11:0] camera_step;
+        input [11:0] p;
         input minus;
-        reg [13:0] q;
+        reg [11:0] q;
         begin
             q = p;
             q[3:0] = p[3:0] + {{3{minus}}, 1'b1};
             if (minus ? (p[3:0] == 4'd0) : (&p[3:0]))
                 q[7:4] = p[7:4] + {{3{minus}}, 1'b1};
             if (minus ? (p[7:0] == 8'd0) : (&p[7:0]))
-                q[13:8] = p[13:8] + {{5{minus}}, 1'b1};
+                q[11:8] = p[11:8] + {{3{minus}}, 1'b1};
             camera_step = q;
         end
     endfunction
@@ -115,8 +117,8 @@ module tt_um_gba_yellow (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             vsync_d <= 1'b0;
-            camera_x <= 14'd0;
-            camera_y <= 14'd0;
+            camera_x <= 12'd0;
+            camera_y <= 12'd0;
             facing <= DOWN;
             walking <= 1'b0;
             walk_phase <= 4'd0;
@@ -124,8 +126,8 @@ module tt_um_gba_yellow (
             vsync_d <= vsync;
             if (frame_tick) begin
                 if (btn_home) begin
-                    camera_x <= 14'd0;
-                    camera_y <= 14'd0;
+                    camera_x <= 12'd0;
+                    camera_y <= 12'd0;
                     facing <= DOWN;
                     walking <= 1'b0;
                     walk_phase <= 4'd0;
@@ -151,17 +153,18 @@ module tt_um_gba_yellow (
     wire [7:0] sx = pix_x[9:2];
     wire [7:0] sy = pix_y[9:2];
     // Stage 1: world coordinates. No tile decoding on the adder path.
-    reg [13:0] wx, wy;
+    reg [11:0] wx, wy;
     always @(posedge clk) begin
-        wx <= camera_x + {6'd0, sx};
-        wy <= camera_y + {6'd0, sy};
+        wx <= camera_x + {4'd0, sx};
+        wy <= camera_y + {4'd0, sy};
     end
-    wire [9:0] tx = wx[13:4];
-    wire [9:0] ty = wy[13:4];
+    wire [7:0] tx = wx[11:4];
+    wire [7:0] ty = wy[11:4];
     wire [3:0] lx = wx[3:0];
     wire [3:0] ly = wy[3:0];
 
-    // Monochrome shade aliases. Art geometry is shared with the colour edition.
+    // Binary terrain geometry remains identical to the passing B&W design.
+    // A small tile-dependent palette below converts this mask to true grayscale.
     localparam INK = 1'd0;
     localparam DARK = 1'd0;
     localparam GRASS = 1'd1;
@@ -176,16 +179,16 @@ module tt_um_gba_yellow (
 
     // Small combinational coordinate mixer. Fold high tile bits into
     // low bits, then combine axes with nonlinear AND terms. No wide adders.
-    wire [3:0] mx = tx[3:0] ^ tx[7:4] ^ {tx[9:8], tx[9:8]};
-    wire [3:0] my = ty[3:0] ^ ty[7:4] ^ {ty[9:8], ty[9:8]};
+    wire [3:0] mx = tx[3:0] ^ tx[7:4];
+    wire [3:0] my = ty[3:0] ^ ty[7:4];
     wire [3:0] hash = mx ^ {my[1:0], my[3:2]} ^
                       ({mx[2:0], mx[3]} & {my[0], my[3:1]}) ^
-                      {tx[6], ty[5], tx[8], ty[9]};
+                      {tx[6], ty[5], 2'b00};
     // Coarse regional variation: constant over groups of 4x4 tiles.
-    wire [2:0] region = tx[4:2] ^ ty[7:5] ^ ty[4:2] ^ tx[9:7];
+    wire [2:0] region = tx[4:2] ^ ty[7:5] ^ ty[4:2] ^ {2'b00, tx[7]};
     // Exactly the original 160x120 viewport is hand-authored. The
     // partial tile at the bottom is clipped at y=120, not extended.
-    wire home_pixel = (wx[13:8] == 6'd0) && (wy[13:8] == 6'd0) &&
+    wire home_pixel = (wx[11:8] == 4'd0) && (wy[11:8] == 4'd0) &&
                       (wx[7:0] < 8'd160) && (wy[7:0] < 8'd120);
     reg [2:0] tile;
     reg [29:0] home_row;
@@ -324,6 +327,24 @@ module tt_um_gba_yellow (
         endcase
     end
 
+    // Four physical shades: 00 black, 01 dark gray, 10 light gray, 11 white.
+    // The original binary masks provide the most significant shade bit.
+    // Grass and water shadows are soft; trees, rocks and fences retain black
+    // outlines. Paths and water ripples are white. A few existing art details
+    // are picked out in white without widening the whole terrain renderer.
+    wire soft_dark = (tile_q[2:1] == 2'b00) ||
+                     (tile_q == T_WATER) || (tile_q == T_PATH);
+    wire tree_glint = (tile_q == T_TREE) &&
+                      ((ly_q == 4 && lx_q >= 5 && lx_q <= 7) ||
+                       (ly_q == 5 && lx_q == 4));
+    wire flower_glint = (tile_q == T_FLOWER) &&
+                        ((lx_q == 4 && ly_q == 4) || (lx_q == 11 && ly_q == 8));
+    wire rock_glint = (tile_q == T_ROCK) &&
+                      (lx_q >= 6 && lx_q <= 9 && ly_q >= 6 && ly_q <= 9);
+    wire bright_white = (tile_q == T_WATER) || (tile_q == T_PATH) ||
+                        tree_glint || flower_glint || rock_glint;
+    wire [1:0] scenery_gray = {scenery, scenery ? bright_white : soft_dark};
+
     // Unique home landmarks, clipped to the initial screen in WORLD space.
     // Cottage: gold roof, pale wall, doorway, two dark windows.
     wire [5:0] hx = home_wx[5:0] - 6'd16;
@@ -331,51 +352,53 @@ module tt_um_gba_yellow (
     wire cottage = home_q && home_wx>= 8'd16 && home_wx< 8'd52 &&
                                    home_wy>= 8'd12 && home_wy< 8'd46;
     wire home_text;
-    // 2-bit override: [1] selects the landmark, [0] is its shade.
+    // Compact landmark code: 00 transparent, 01 black, 10 light gray,
+    // 11 white. Keeping transparency in the palette avoids a third flop.
+    localparam [1:0] LM_INK=2'd1, LM_GRAY=2'd2, LM_WHITE=2'd3;
     reg [1:0] landmark;
     always @* begin
         landmark = 2'b00;
         if (cottage) begin
             if (hx>=3 && hx<=32 && hy>=12 && hy<=32) begin
-                landmark = {1'b1, LIGHT};
-                if (hx==3 || hx==32 || hy==32) landmark = {1'b1, INK};
-                else if (hy==30 || hy==31) landmark = {1'b1, EARTH};
+                landmark = LM_WHITE;
+                if (hx==3 || hx==32 || hy==32) landmark = LM_INK;
+                else if (hy==30 || hy==31) landmark = LM_INK;
                 // Door and windows.
                 if (hx>=14 && hx<=21 && hy>=21) begin
-                    landmark = {1'b1, INK};
-                    if (hx>=16 && hx<=19 && hy>=23 && hy<=31) landmark = {1'b1, DARK};
-                    if (hx==19 && hy==27) landmark = {1'b1, GOLD};
+                    landmark = LM_INK;
+                    if (hx>=16 && hx<=19 && hy>=23 && hy<=31) landmark = LM_INK;
+                    if (hx==19 && hy==27) landmark = LM_GRAY;
                 end
                 if (((hx>=6 && hx<=11) || (hx>=24 && hx<=29)) &&
                     hy>=19 && hy<=25) begin
-                    landmark = {1'b1, INK};
+                    landmark = LM_INK;
                     if (hy>=20 && hy<=24 && hx!=8 && hx!=26 && hy!=22)
-                        landmark = {1'b1, FOAM};
+                        landmark = LM_WHITE;
                 end
             end
             // Sloped roof, from the narrow ridge to the wide eaves.
             if (hy<=15 && hx>= (6'd15-hy) && hx<= (6'd20+hy)) begin
-                landmark = {1'b1, GOLD};
-                if (hy==0 || hy==15 || hx==(6'd15-hy) || hx==(6'd20+hy)) landmark = {1'b1, INK};
-                else if (hy[1:0]==2'b11 || (hx[2:0]==3'b0 && hy[1:0]!=0)) landmark = {1'b1, EARTH};
+                landmark = LM_GRAY;
+                if (hy==0 || hy==15 || hx==(6'd15-hy) || hx==(6'd20+hy)) landmark = LM_INK;
+                else if (hy[1:0]==2'b11 || (hx[2:0]==3'b0 && hy[1:0]!=0)) landmark = LM_INK;
             end
             // Chimney.
             if (hx>=25 && hx<=29 && hy>=1 && hy<=8) begin
-                landmark = {1'b1, INK};
-                if (hx>=26 && hx<=28 && hy>=2) landmark = {1'b1, EARTH};
+                landmark = LM_INK;
+                if (hx>=26 && hx<=28 && hy>=2) landmark = LM_INK;
             end
         end
         // A little front walk joins the house to the main crossroad.
         if (home_q && home_wx>= 8'd30 && home_wx<= 8'd37 && home_wy>= 8'd46 && home_wy< 8'd48)
-            landmark = {1'b1, LIGHT};
+            landmark = LM_WHITE;
         // The home sign at (98,76) is not generated elsewhere.
         if (home_q && home_wx>= 8'd98 && home_wx<= 8'd125 && home_wy>= 8'd76 && home_wy<= 8'd88) begin
-            landmark = {1'b1, GOLD};
-            if (home_wx== 8'd98 || home_wx== 8'd125 || home_wy== 8'd76 || home_wy== 8'd88) landmark = {1'b1, INK};
-            else if (home_text) landmark = {1'b1, INK};
+            landmark = LM_GRAY;
+            if (home_wx== 8'd98 || home_wx== 8'd125 || home_wy== 8'd76 || home_wy== 8'd88) landmark = LM_INK;
+            else if (home_text) landmark = LM_INK;
         end
         if (home_q && (home_wx== 8'd110 || home_wx== 8'd111 || home_wx== 8'd112) &&
-            home_wy>= 8'd89 && home_wy<= 8'd93) landmark = {1'b1, INK};
+            home_wy>= 8'd89 && home_wy<= 8'd93) landmark = LM_INK;
     end
 
     // Tiny 3x5 bitmap letters H O M E.
@@ -502,34 +525,38 @@ module tt_um_gba_yellow (
     end
     wire [1:0] sprite_pixel = sprite_row_q[{~art_x_q, 1'b0} +: 2];
 
-    // Stage 2 (sprite): encode an opaque sprite/shadow or transparent pixel.
+    // Stage 2 (sprite): preserve the original 2-bit artwork index.
+    // 00 transparent, 01 black outline, 10 dark gray clothes/shadow,
+    // 11 white skin/hat. No extra sprite pipeline registers.
     reg [1:0] sprite_overlay_q;
     always @(posedge clk) begin
         if (sprite_area_q && (sprite_pixel != 2'd0))
-            sprite_overlay_q <= {1'b1, sprite_pixel[1]};
+            sprite_overlay_q <= sprite_pixel;
         else if (shadow_q)
-            sprite_overlay_q <= {1'b1, DARK};
+            sprite_overlay_q <= 2'd2;
         else
             sprite_overlay_q <= 2'b00;
     end
 
     // Stage 3: render scenery and landmarks in parallel, not in series.
-    reg scenery_q;
+    reg [1:0] scenery_q;
     reg [1:0] landmark_q, sprite_overlay_d;
     always @(posedge clk) begin
-        scenery_q <= scenery;
+        scenery_q <= scenery_gray;
         landmark_q <= landmark;
         sprite_overlay_d <= sprite_overlay_q;
     end
 
     // Stage 4: select the topmost opaque layer and register the VGA pixel.
-    reg pixel_colour;
+    reg [1:0] pixel_colour;
     always @(posedge clk) begin
-        if (sprite_overlay_d[1]) pixel_colour <= sprite_overlay_d[0];
-        else if (landmark_q[1]) pixel_colour <= landmark_q[0];
+        if (sprite_overlay_d != 2'd0)
+            pixel_colour <= {&sprite_overlay_d, sprite_overlay_d[1]};
+        else if (landmark_q != 2'd0)
+            pixel_colour <= {landmark_q[1], &landmark_q};
         else pixel_colour <= scenery_q;
     end
-    wire [1:0] gray = {2{active_pipe[3] & pixel_colour}};
+    wire [1:0] gray = active_pipe[3] ? pixel_colour : 2'b00;
     assign R = gray;
     assign G = gray;
     assign B = gray;
