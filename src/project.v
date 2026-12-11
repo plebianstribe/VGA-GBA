@@ -207,7 +207,7 @@ module tt_um_gba_yellow (
     // Exactly the original 160x120 viewport is hand-authored. The
     // partial tile at the bottom is clipped at y=120, not extended.
     wire home_pixel = (wx[11:8] == 4'd0) && (wy[11:8] == 4'd0) &&
-                      (wx[7:0] < 8'd160) && (wy[7:0] < 8'd120);
+                      (wx[7:0] < 8'd160) && (wy[7:0] < 8'd128);
     reg [2:0] tile;
     // Same 80 home tiles as before. Decode shared row/column groups
     // directly, rather than construct a 30-bit row and mux ten columns.
@@ -439,16 +439,17 @@ module tt_um_gba_yellow (
     end
     assign home_text = (home_wy>= 8'd79 && home_wy<= 8'd83 && home_wx>= 8'd106 && home_wx<= 8'd120) && sign_ink;
 
-    // Original 16x16 character sprite; 0 transparent, 1 outline,
-    // 2 clothing/hair, 3 skin/hat/trousers (coloured by row band). LEFT mirrors RIGHT.
-    // The character remains at screen centre (80,60), never world-fixed.
-    wire sprite_area = sx>=8'd72 && sx<8'd88 && sy>=8'd52 && sy<8'd68;
+    // 16x16 character sprite.
+    // 0 transparent, 1 outline, 2 clothing/hair, 3 skin/hat/shoes.
+    wire sprite_area = sx>=8'd72 && sx<8'd88 &&
+                       sy>=8'd52 && sy<8'd68;
     wire [3:0] spx = sx[3:0] - 4'd8;
     wire [3:0] spy = sy[3:0] - 4'd4;
-    // Both vertical views share one asymmetric stride, mirrored each phase.
-    // All head and torso rows are symmetric, so only arms/feet appear to move.
-    wire mirror_art = (facing == LEFT) || (!facing[1] && walking && !walk_phase[3]);
+
+    wire mirror_art = (facing == LEFT) ||
+                      (!facing[1] && walking && !walk_phase[3]);
     wire [3:0] art_x = mirror_art ? ~spx : spx;
+
     reg [31:0] sprite_row;
     always @* begin
         sprite_row = 32'd0;
@@ -459,21 +460,40 @@ module tt_um_gba_yellow (
                     4'd1: sprite_row = 32'h00155400;
                     4'd2: sprite_row = 32'h017ffd40;
                     4'd3: sprite_row = 32'h01ffff40;
-                    4'd4: sprite_row = facing[0] ? 32'h01555540 : 32'h05555550;
-                    4'd5: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h0077dd00;
-                    4'd6: sprite_row = facing[0] ? 32'h01aaaa40 : 32'h007ffd00;
+                    4'd4: sprite_row = facing[0] ?
+                            32'h01555540 : 32'h05555550;
+                    4'd5: sprite_row = facing[0] ?
+                            32'h01aaaa40 : 32'h0077dd00;
+                    4'd6: sprite_row = facing[0] ?
+                            32'h01aaaa40 : 32'h007ffd00;
                     4'd7: sprite_row = 32'h00555500;
-                    4'd8: sprite_row = walking ? 32'h006aa9d0 : 32'h016aa940;
-                    4'd9: sprite_row = walking ? (facing[0] ? 32'h005555d0 : 32'h006aa9d0) : (facing[0] ? 32'h075555d0 : 32'h076aa9d0);
-                    4'd10: sprite_row = facing[0] ? 32'h077ffdd0 : 32'h076969d0;
-                    4'd11: sprite_row = walking ? (facing[0] ? 32'h077ffd00 : 32'h076aa900) : (facing[0] ? 32'h017ffd40 : 32'h016aa940);
-                    4'd12: sprite_row = 32'h00555500;
+
+                    // Blue shirt and swinging arms.
+                    4'd8: sprite_row = walking ?
+                            32'h006aa9d0 : 32'h016aa940;
+                    4'd9: sprite_row = walking ?
+                            32'h006aa9d0 : 32'h076aa9d0;
+
+                    // UP: lowered black waistline.
+                    // DOWN: original shirt detail.
+                    4'd10: sprite_row = facing[0] ?
+                             32'h075555d0 : 32'h076969d0;
+
+                    // Brown trousers start at row 11.
+                    4'd11: sprite_row = walking ?
+                             32'h076aa900 : 32'h016aa940;
+                    4'd12: sprite_row = 32'h00696900;
+
+                    // White shoes and black soles.
                     4'd13: sprite_row = 32'h007d7d00;
-                    4'd14: sprite_row = walking ? 32'h00551500 : 32'h00555500;
-                    4'd15: sprite_row = walking ? 32'h00540000 : 32'h00000000;
+                    4'd14: sprite_row = walking ?
+                            32'h00545500 : 32'h00555500;
+                    4'd15: sprite_row = walking ?
+                            32'h00001500 : 32'h00000000;
                     default: sprite_row = 32'd0;
                 endcase
             end
+
             LEFT, RIGHT: begin
                 case (spy)
                     4'd0: sprite_row = 32'h00000000;
@@ -487,47 +507,73 @@ module tt_um_gba_yellow (
                     4'd8: sprite_row = 32'h0056a900;
                     4'd9: sprite_row = 32'h01f69d00;
                     4'd10: sprite_row = 32'h01f69d00;
+
+                    // Brown trousers.
                     4'd11: sprite_row = 32'h00569400;
-                    4'd12: sprite_row = 32'h00155400;
-                    4'd13: sprite_row = !walking ? 32'h001f7d00 :
-                        (walk_phase[3] ? 32'h007d07d0 : 32'h0007d000);
-                    4'd14: sprite_row = !walking ? 32'h00155500 :
-                        (walk_phase[3] ? 32'h01540550 : 32'h00155400);
-                    4'd15: sprite_row = !walking ? 32'h00000000 :
-                        (walk_phase[3] ? 32'h00000000 : 32'h00141400);
+                    4'd12: sprite_row = 32'h001aa400;
+
+                    // White shoes and walking animation.
+                    4'd13: sprite_row = !walking ?
+                            32'h001f7d00 :
+                            (walk_phase[3] ?
+                            32'h007d1f40 : 32'h0007d000);
+                    4'd14: sprite_row = !walking ?
+                            32'h00155500 :
+                            (walk_phase[3] ?
+                            32'h01541540 : 32'h00155400);
+                    4'd15: sprite_row = !walking ?
+                             32'h00000000 :
+                             (walk_phase[3] ?
+                              32'h00000000 : 32'h00141400);
                     default: sprite_row = 32'd0;
                 endcase
             end
             default: sprite_row = 32'd0;
         endcase
     end
-    // Stage 1 (sprite): select the eight-pixel half before the register.
-    // This cuts the 32-bit row register to 16 bits and splits the mux across
-    // the same pipeline stages. All original artwork bits are unchanged.
+
+    // Stage 1: select eight-pixel sprite half.
     reg [15:0] sprite_half_q;
     reg [2:0] art_x_q;
     reg [1:0] sprite_band_q;
     reg sprite_area_q, shadow_q;
-    always @(posedge clk) begin
-        sprite_half_q <= art_x[3] ? sprite_row[15:0] : sprite_row[31:16];
-        art_x_q <= art_x[2:0];
-        sprite_band_q <= spy[3:2];
-        sprite_area_q <= sprite_area;
-        shadow_q <= (sx>=8'd75 && sx<=8'd84 && sy>=8'd65 && sy<=8'd67);
-    end
-    wire [1:0] sprite_pixel = sprite_half_q[{~art_x_q, 1'b0} +: 2];
 
-    // Stage 2: small sprite overlay code (0 = transparent). The original
-    // 2-bit art ROM is retained; row bands distinguish cap, hair and legs.
-    // Shadow is independent of clothing for leg contrast.
+    always @(posedge clk) begin
+        sprite_half_q <= art_x[3] ?
+                         sprite_row[15:0] : sprite_row[31:16];
+        art_x_q <= art_x[2:0];
+
+        // Row 11 uses brown clothing but retains cream hands.
+        sprite_band_q <= (spy == 4'd11) ?
+                          2'd1 : spy[3:2];
+
+        sprite_area_q <= sprite_area;
+        shadow_q <= (sx>=8'd75 && sx<=8'd84 &&
+                     sy>=8'd65 && sy<=8'd67);
+    end
+
+    wire [1:0] sprite_pixel =
+        sprite_half_q[{~art_x_q, 1'b0} +: 2];
+
+    // Stage 2: sprite colour decoding.
     reg [2:0] sprite_overlay_q;
+
     always @(posedge clk) begin
         if (sprite_area_q && (sprite_pixel != 2'd0)) begin
             case (sprite_pixel)
-                2'd1: sprite_overlay_q <= 3'd1; // outline
-                2'd2: sprite_overlay_q <= (sprite_band_q == 2'd1) ? 3'd6 : 3'd2;
-                2'd3: sprite_overlay_q <= (sprite_band_q == 2'd0) ? 3'd4 :
-                                          (sprite_band_q == 2'd3) ? 3'd7 : 3'd3;
+                // Black outline.
+                2'd1: sprite_overlay_q <= 3'd1;
+
+                // Blue shirt or brown hair/trousers.
+                2'd2: sprite_overlay_q <=
+                          sprite_band_q[0] ? 3'd6 : 3'd2;
+
+                // Red cap, white shoes or cream skin.
+                2'd3: sprite_overlay_q <=
+                          (sprite_band_q == 2'd0) ? 3'd4 :
+                          (sprite_band_q == 2'd3) ? 3'd7 :
+                                                   3'd3;
+
                 default: sprite_overlay_q <= 3'd0;
             endcase
         end else if (shadow_q)
