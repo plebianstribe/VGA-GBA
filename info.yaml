@@ -26,7 +26,7 @@ pinout:
   ui[1]: "Move Right"
   ui[2]: "Move Up"
   ui[3]: "Move Down"
-  ui[4]: ""
+  ui[4]: "Collision Toggle"
   ui[5]: ""
   ui[6]: ""
   ui[7]: "Reset to Home"
